@@ -1,0 +1,506 @@
+================================================================
+   PROJECT FLOW VALIDATION
+================================================================
+   Aapne 8-layer flow describe kiya tha.
+   Project ko us flow ke against validate kiya gaya hai.
+   Result : Mostly OK, but 12 issues found across 6 layers.
+================================================================
+
+
+================================================================
+ OVERALL VERDICT
+================================================================
+
+   Layer                          Status    Issues
+   ─────────────────────────────  ────────  ──────
+   1. Data Generation (Source)    ✓ N/A     0  (out of scope)
+   2. Kafka (Ingestion)           ⚠ OK      1
+   3. Kafka Consumer              ✗ BUG     2
+   4. Transformation+Enrichment   ✗ MISSING 4
+   5. Iceberg (Bronze)            ⚠ OK      2
+   6. Nessie (Version Control)    ⚠ WEAK    1
+   7. Trino (Query)               ⚠ OK      1
+   8. OpenShift (Execution)       ✗ BUG     1
+
+   TOTAL ISSUES : 12
+
+
+================================================================
+ LAYER-BY-LAYER VALIDATION
+================================================================
+
+
+----------------------------------------------------------------
+ LAYER 1 : Data Generation (Source)
+----------------------------------------------------------------
+   Aapne kaha    : Banking systems → JSON data
+   Project me    : Out of project scope (external)
+   Status        : ✓ N/A
+   Action needed : Kuch nahi
+
+
+----------------------------------------------------------------
+ LAYER 2 : Kafka (Ingestion)
+----------------------------------------------------------------
+   Aapne kaha    : 5 topics - finacle-transactions,
+                   finacle-customers, aml-alerts,
+                   cibil-bureau, npa-report
+   Project me    : Saare 5 topics defined hain in code
+                   (kafka_consumer.py line 144-149)
+                   Lekin abhi sirf 1 actually run ho raha hai
+   Status        : ⚠ Partially OK
+
+   ISSUE #1: Kafka credentials hardcoded as default
+   ─────────────────────────────────────────────────
+   File   : app/config.py line 23
+   Value  : KAFKA_PASSWORD default = "change-me"
+   Issue  : Production me Kubernetes Secret se aana chahiye
+   Fix    : Default ko remove karo, ya empty string rakho
+            Job YAML me Secret reference karo (already
+            documented in plan)
+
+
+----------------------------------------------------------------
+ LAYER 3 : Kafka Consumer
+----------------------------------------------------------------
+   Aapne kaha    : Consumer reads from Kafka, JSON → struct,
+                   DataFrame banaye
+   Project me    : Sab kaam ho raha hai
+                   File: app/kafka_consumer.py
+   Status        : ✗ Bug present
+
+   ISSUE #2: Schema mismatch causing NULL fields
+   ──────────────────────────────────────────────
+   File   : app/kafka_consumer.py line 26-41
+   Issue  : 1002 rows ingest hue, lekin saare fields
+            NULL/blank hain (production output me dekha)
+   Cause  : Producer JSON keys schema ke field names se
+            match nahi karte (probably camelCase issue)
+   Fix    : Raw Kafka message dekho, schema fields update
+            karo (DATA_FETCH_ISSUE_ANALYSIS.txt me details)
+
+
+   ISSUE #3: spark-submit syntax in entrypoint
+   ────────────────────────────────────────────
+   File   : Dockerfile line 87-90
+   Code   :
+     exec /opt/spark/bin/spark-submit \
+         --conf spark.driver.extraJavaOptions=... \
+         -m app.index "$@"
+   Issue  : `-m app.index` is Python module syntax,
+            spark-submit expects path to .py file or
+            --py-files for modules
+   Fix    : Replace with:
+     exec /opt/spark/bin/spark-submit \
+         --conf spark.driver.extraJavaOptions=... \
+         --py-files /app/app \
+         /app/app/index.py "$@"
+
+   ALTERNATIVE FIX (cleaner):
+     Use `python -m app.index` for both modes (since
+     PySpark is installed via pip), spark-submit nahi
+     chahiye agar local mode use kar rahe ho
+
+
+----------------------------------------------------------------
+ LAYER 4 : Transformation + Enrichment
+----------------------------------------------------------------
+   Aapne kaha    : 4 transformations:
+                   ─ Add metadata (topic name)
+                   ─ Add metadata (ingestion timestamp)
+                   ─ Rename fields
+                   ─ Type conversion
+   Project me    : Sirf 2 hain (timestamp + source)
+   Status        : ✗ 4 missing pieces
+
+   File: app/kafka_consumer.py line 256-260
+
+   Current code:
+     df_parsed = ...
+       .select("data.*")
+       .withColumn("_ingestion_ts", current_timestamp())  ← only this
+       .withColumn("_source", lit("kafka"))               ← and this
+
+   ISSUE #4: Topic name as column NOT added
+   ─────────────────────────────────────────
+   Aapne flow me bola : "Add metadata: topic name"
+   Project me         : Missing
+   Impact             : Trino me kafka_topic column
+                        unavailable (errors)
+   Fix                :
+     .withColumn("kafka_topic", lit(topic))
+
+
+   ISSUE #5: Field renaming NOT happening
+   ───────────────────────────────────────
+   Aapne flow me bola : "Rename fields"
+   Project me         : Schema field names directly use
+                        ho rahe hain (no renaming)
+   Impact             : Producer ke camelCase aur
+                        consumer ke snake_case me
+                        mismatch
+   Fix                : Add explicit rename:
+     df_parsed = df_parsed.select(
+       col("data.txnId").alias("txn_id"),
+       col("data.customerId").alias("customer_id"),
+       ...
+     )
+
+
+   ISSUE #6: Type conversion NOT happening
+   ────────────────────────────────────────
+   Aapne flow me bola : "Type conversion"
+   Project me         : Saare fields StringType hain
+                        (line 26-41 sab StringType)
+   Impact             : Trino queries me TRY_CAST karna
+                        padta hai har query me
+   Fix                : Use proper types in schema:
+     StructField("amount", DecimalType(18,2)),
+     StructField("txn_date", TimestampType()),
+     StructField("balance_after", DecimalType(18,2)),
+
+   OR cast in transformation step:
+     df_parsed = df_parsed.withColumn(
+       "amount", col("amount").cast("decimal(18,2)")
+     )
+
+
+   ISSUE #7: No data cleaning step
+   ────────────────────────────────
+   Aapne flow me bola : "clean → format"
+   Project me         : Koi cleaning nahi
+   Examples missing   :
+                       ─ Trim whitespace
+                       ─ Drop NULL primary keys
+                       ─ Reject malformed JSON
+                       ─ Deduplicate by txn_id
+   Fix                : Add after parse:
+     from pyspark.sql.functions import trim
+     df_parsed = (
+       df_parsed
+       .filter(col("txn_id").isNotNull())
+       .withColumn("channel", trim(col("channel")))
+       .dropDuplicates(["txn_id"])
+     )
+
+
+----------------------------------------------------------------
+ LAYER 5 : Iceberg (Bronze)
+----------------------------------------------------------------
+   Aapne kaha    : 5 Iceberg tables under bronze namespace
+   Project me    : Tables defined ✓, namespace setup ✓
+   Status        : ⚠ OK with warnings
+
+   ISSUE #8: Catalog name inconsistency
+   ─────────────────────────────────────
+   Spark side    : "lakehouse.bronze.<table>"
+                   (kafka_consumer.py line 145-149)
+   Trino side    : "iceberg.bronze.<table>"
+                   (trino_client.py line 105, 112, etc.)
+
+   Yeh actually working hai kyunki dono Nessie warehouse
+   point karte hain. Lekin confusing naming hai.
+
+   Fix : Trino me bhi catalog "lakehouse" name use karo,
+         OR Spark me catalog "iceberg" name use karo.
+         Same naam dono jagah.
+
+
+   ISSUE #9: No partitioning on tables
+   ────────────────────────────────────
+   File   : app/kafka_consumer.py line 265-269
+   Code   :
+     df_parsed.writeTo(iceberg_table)
+       .tableProperty("format-version", "2")
+       .createOrReplace()
+   Issue  : No partition spec defined
+   Impact : Bade datasets pe queries slow honge
+            (full table scan har query me)
+   Fix    : Add partitioning:
+     df_parsed.writeTo(iceberg_table)
+       .tableProperty("format-version", "2")
+       .partitionedBy(days(col("_ingestion_ts")))
+       .createOrReplace()
+
+
+----------------------------------------------------------------
+ LAYER 6 : Nessie (Version Control)
+----------------------------------------------------------------
+   Aapne kaha    : Track changes, rollback, branches
+   Project me    : Configured ✓ but underutilized
+   Status        : ⚠ Weak
+
+   ISSUE #10: Nessie features not exposed
+   ───────────────────────────────────────
+   Currently only used implicitly as catalog backend.
+   Aapke flow me bola tha "Track changes, rollback,
+   branches" - lekin actual features use nahi ho rahe.
+
+   Fix : Add to trino_client.py or Spark side:
+     ─ Time travel queries (snapshots)
+     ─ Branch operations (create dev branches)
+     ─ History inspection
+
+   Example queries to add:
+     SELECT * FROM iceberg.bronze."finacle_transactions$snapshots";
+     SELECT * FROM iceberg.bronze."finacle_transactions$history";
+
+   For Nessie branches:
+     spark.sql("CREATE BRANCH dev_branch IN lakehouse")
+     spark.sql("USE BRANCH dev_branch IN lakehouse")
+
+
+----------------------------------------------------------------
+ LAYER 7 : Trino (Query)
+----------------------------------------------------------------
+   Aapne kaha    : SQL queries on Iceberg tables
+   Project me    : Working ✓ with TRY_CAST safety
+   Status        : ⚠ OK with one warning
+
+   ISSUE #11: Queries fail on missing tables
+   ──────────────────────────────────────────
+   File   : app/trino_client.py
+   Issue  : 4 sections expect aml_alerts, cibil_bureau,
+            npa_report, finacle_customers tables -
+            but only finacle_transactions populated
+   Note   : Code already handles this gracefully via
+            _table_exists() check (line 89-95) - GOOD!
+   Status : Actually OK - errors aate hain but skip
+            bhi ho jaate hain. Production me clean.
+
+
+----------------------------------------------------------------
+ LAYER 8 : OpenShift (Execution)
+----------------------------------------------------------------
+   Aapne kaha    : Pods, jobs, containers run yahaan
+   Project me    : Dockerfile ✓ POC pod ✓
+   Status        : ✗ Bugs present
+
+   ISSUE #12: PodSecurity violations
+   ──────────────────────────────────
+   Output dikha tha:
+     Warning: would violate PodSecurity "restricted:latest":
+     - allowPrivilegeEscalation != false
+     - unrestricted capabilities
+     - runAsNonRoot != true
+     - seccompProfile not set
+
+   Fix: Pod YAML me securityContext add karo
+        (PLAN_OF_ACTION.txt B1 me detail hai)
+
+
+================================================================
+ SUMMARY OF ALL 12 ISSUES
+================================================================
+
+   #   Layer            Issue                          Severity
+   ──  ──────────────   ─────────────────────────────  ────────
+   1   Kafka            Hardcoded default password     LOW
+   2   Consumer         Schema mismatch (NULL fields)  HIGH
+   3   Consumer         spark-submit -m flag wrong     MEDIUM
+   4   Transformation   topic name not added           MEDIUM
+   5   Transformation   field rename not done          HIGH
+   6   Transformation   type conversion not done       MEDIUM
+   7   Transformation   no data cleaning               MEDIUM
+   8   Iceberg          catalog name inconsistent      LOW
+   9   Iceberg          no partitioning                LOW
+   10  Nessie           features unused                LOW
+   11  Trino            queries fail on missing tbls   LOW (handled)
+   12  OpenShift        PodSecurity violations         MEDIUM
+
+
+================================================================
+ PRIORITY-ORDERED FIX LIST
+================================================================
+
+
+   [PRIORITY 1 - CRITICAL] Production blocker
+   ───────────────────────────────────────────
+   Issue #2 + #5 : Schema mismatch (combined fix)
+   Issue #4      : Add kafka_topic column
+   Issue #12     : PodSecurity violations
+
+   Why first    : Without these, data pipeline broken
+   Time needed  : 1-2 hours
+   File changes : kafka_consumer.py + pod YAML
+
+
+   [PRIORITY 2 - IMPORTANT] Quality improvements
+   ──────────────────────────────────────────────
+   Issue #6 : Type conversion (DECIMAL, TIMESTAMP)
+   Issue #7 : Data cleaning (trim, dedupe)
+   Issue #3 : spark-submit syntax fix
+
+   Why next     : Improves data quality, removes
+                  TRY_CAST repetition in queries
+   Time needed  : 2-3 hours
+   File changes : kafka_consumer.py + Dockerfile
+
+
+   [PRIORITY 3 - NICE TO HAVE] Production hardening
+   ─────────────────────────────────────────────────
+   Issue #1  : Remove default password
+   Issue #8  : Catalog naming consistency
+   Issue #9  : Add partitioning
+   Issue #10 : Use Nessie features
+
+   Why later  : Optimization, not blocking
+   Time needed: 1-2 hours
+   File changes: config.py + kafka_consumer.py
+
+
+   [PRIORITY 4 - INFO ONLY] Already handled
+   ─────────────────────────────────────────
+   Issue #11 : Trino missing tables
+
+   Why ignore : Code already handles via _table_exists()
+
+
+================================================================
+ EXACT CODE CHANGES NEEDED
+================================================================
+
+
+   CHANGE 1: kafka_consumer.py line 256-260
+   ─────────────────────────────────────────
+
+   FIND:
+     df_parsed = (
+         df_raw
+         .selectExpr("CAST(key AS STRING) as kafka_key",
+                     "CAST(value AS STRING) as json_value")
+         .select(
+             col("kafka_key"),
+             from_json(col("json_value"), schema).alias("data")
+         )
+         .select("data.*")
+         .withColumn("_ingestion_ts", current_timestamp())
+         .withColumn("_source", lit("kafka"))
+     )
+
+   REPLACE WITH:
+     df_parsed = (
+         df_raw
+         .selectExpr("CAST(key AS STRING) as kafka_key",
+                     "CAST(value AS STRING) as json_value")
+         .select(
+             col("kafka_key"),
+             from_json(col("json_value"), schema).alias("data")
+         )
+         .select("data.*")
+         # Type conversions
+         .withColumn("amount",
+                     col("amount").cast("decimal(18,2)"))
+         .withColumn("balance_after",
+                     col("balance_after").cast("decimal(18,2)"))
+         # Cleaning
+         .filter(col("txn_id").isNotNull())
+         .withColumn("channel",
+                     trim(col("channel")))
+         .withColumn("txn_type",
+                     trim(col("txn_type")))
+         .dropDuplicates(["txn_id"])
+         # Metadata enrichment
+         .withColumn("kafka_topic", lit(topic))
+         .withColumn("_ingestion_ts", current_timestamp())
+         .withColumn("_source", lit("kafka"))
+     )
+
+
+   CHANGE 2: kafka_consumer.py line 230 (imports)
+   ───────────────────────────────────────────────
+
+   ADD `trim` to imports:
+     from pyspark.sql.functions import (
+         col, from_json, current_timestamp, lit, trim
+     )
+
+
+   CHANGE 3: Dockerfile line 87-90
+   ────────────────────────────────
+
+   FIND:
+     exec /opt/spark/bin/spark-submit \
+         --conf spark.driver.extraJavaOptions=-Daws.region=${AWS_REGION} \
+         --conf spark.executor.extraJavaOptions=-Daws.region=${AWS_REGION} \
+         -m app.index "$@"
+
+   REPLACE WITH:
+     exec /opt/spark/bin/spark-submit \
+         --conf spark.driver.extraJavaOptions=-Daws.region=${AWS_REGION} \
+         --conf spark.executor.extraJavaOptions=-Daws.region=${AWS_REGION} \
+         /app/app/index.py "$@"
+
+
+   CHANGE 4: Pod YAML - add securityContext
+   ─────────────────────────────────────────
+
+   ADD under spec.template.spec:
+     securityContext:
+       runAsNonRoot: true
+       runAsUser: 185
+       seccompProfile:
+         type: RuntimeDefault
+
+   ADD under containers[].securityContext:
+     securityContext:
+       allowPrivilegeEscalation: false
+       capabilities:
+         drop: ["ALL"]
+
+
+   CHANGE 5: config.py line 23
+   ────────────────────────────
+
+   FIND:
+     KAFKA_PASSWORD = os.environ.get("KAFKA_PASSWORD", "change-me")
+
+   REPLACE WITH:
+     KAFKA_PASSWORD = os.environ.get("KAFKA_PASSWORD", "")
+
+   AND in same file line 34:
+     S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY", "")
+
+
+================================================================
+ WHAT'S WORKING WELL (don't touch)
+================================================================
+
+   ✓ Module structure (config / consumer / client / utils)
+   ✓ Centralized env-based config
+   ✓ Lazy PySpark imports (line 22-24 of consumer)
+   ✓ Context-managed Trino connection (trino_client.py:22)
+   ✓ Graceful error handling (_table_exists check)
+   ✓ TRY_CAST in queries (no crashes on bad data)
+   ✓ Multi-section query design (counts/txn/risk)
+   ✓ Streaming support already coded
+   ✓ Multi-stage Docker build idea
+   ✓ Non-root user 185 in Dockerfile
+   ✓ Bronze/Silver/Gold namespace pre-creation
+
+
+================================================================
+ FINAL VERDICT
+================================================================
+
+   Project Quality   : 7/10
+   Architecture      : ✓ Solid
+   Implementation    : ⚠ Has gaps in transformation layer
+   Production Ready  : ✗ Not yet (12 fixes needed)
+
+   Estimated time to fix all : 4-6 hours
+
+   Aapka described 8-layer flow theoretically perfect hai.
+   Project mostly us flow ko follow karta hai, lekin Layer 4
+   (Transformation) sabse weak hai - 4 out of 12 issues
+   wahin se hain.
+
+   Priority 1 fixes karne ke baad project production-ready
+   ho jayega.
+
+
+================================================================
+   Date     : 2026-04-29
+   File     : PROJECT_FLOW_VALIDATION.txt
+   Project  : Banking Lakehouse - lakehouse-app
+================================================================

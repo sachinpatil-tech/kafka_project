@@ -1,0 +1,118 @@
+================================================================
+   NEW LAKEHOUSE PROJECT - REQUIRED DETAILS CHECKLIST
+================================================================
+   Fill in the values in the [ ... ] brackets below and share
+   this file back. Project will be scaffolded automatically.
+================================================================
+
+
+----------------------------------------------------------------
+ SECTION 1.  PROJECT IDENTITY
+----------------------------------------------------------------
+Project / Image Name        : [ e.g. lakehouse-app          ]
+Image Tag / Version         : [ e.g. 1.0                    ]
+OpenShift / K8s Namespace   : [ e.g. lakehouse-catalog      ]
+Maintainer / Team           : [ e.g. Data Engineering Team  ]
+Short Description           : [ one line about the project  ]
+
+
+----------------------------------------------------------------
+ SECTION 2.  KAFKA  (source of streaming data)
+----------------------------------------------------------------
+KAFKA_BOOTSTRAP_SERVERS     : [ host:9092                   ]
+KAFKA_TOPIC                 : [ e.g. finacle-transactions   ]
+KAFKA_SECURITY_PROTOCOL     : [ default: SASL_PLAINTEXT     ]
+KAFKA_SASL_MECHANISM        : [ default: SCRAM-SHA-512      ]
+KAFKA_USERNAME              : [ e.g. app-user               ]
+KAFKA_PASSWORD              : [ secret - do NOT commit      ]
+
+
+----------------------------------------------------------------
+ SECTION 3.  MINIO / S3  (object storage)
+----------------------------------------------------------------
+S3_ENDPOINT                 : [ http://host:9000            ]
+S3_ACCESS_KEY               : [ e.g. minioadmin             ]
+S3_SECRET_KEY               : [ secret - do NOT commit      ]
+S3_REGION                   : [ default: us-east-1          ]
+Bucket Name                 : [ e.g. lakehouse-warehouse    ]
+
+
+----------------------------------------------------------------
+ SECTION 4.  ICEBERG / NESSIE  (table format + catalog)
+----------------------------------------------------------------
+ICEBERG_WAREHOUSE           : [ s3a://<bucket>/warehouse    ]
+NESSIE_URI                  : [ http://nessie...:19120/api/v2 ]
+NESSIE_REF                  : [ default: main               ]
+
+
+----------------------------------------------------------------
+ SECTION 5.  TRINO  (query engine)
+----------------------------------------------------------------
+TRINO_HOST                  : [ trino.<ns>.svc.cluster.local ]
+TRINO_PORT                  : [ default: 8080               ]
+TRINO_USER                  : [ default: admin              ]
+TRINO_CATALOG               : [ default: iceberg            ]
+TRINO_SCHEMA                : [ default: bronze             ]
+TRINO_HTTP_SCHEME           : [ default: http               ]
+
+
+----------------------------------------------------------------
+ SECTION 6.  DOMAIN / BRONZE TABLES
+----------------------------------------------------------------
+List the table names that this pipeline will manage
+(one per line, no commas):
+
+   1. [ e.g. finacle_transactions ]
+   2. [ e.g. finacle_customers    ]
+   3. [ e.g. aml_alerts           ]
+   4. [ e.g. cibil_bureau         ]
+   5. [ e.g. npa_report           ]
+   6. [ ...add more if needed     ]
+
+
+----------------------------------------------------------------
+ SECTION 7.  CONTAINER REGISTRY  (for build + push)
+----------------------------------------------------------------
+Registry Type               : [ Docker Hub / OpenShift / Other ]
+Registry URL                : [ e.g. default-route-openshift-image-registry.apps.CLUSTER ]
+Registry Username           : [                              ]
+Internal Registry Path      : [ image-registry.openshift-image-registry.svc:5000/<ns>/<image>:<tag> ]
+
+
+----------------------------------------------------------------
+ SECTION 8.  RESOURCE SIZING  (Kubernetes Job - optional)
+----------------------------------------------------------------
+Memory Request              : [ default: 2Gi                ]
+Memory Limit                : [ default: 4Gi                ]
+CPU Request                 : [ default: 1                  ]
+CPU Limit                   : [ default: 2                  ]
+
+
+----------------------------------------------------------------
+ SECTION 9.  QUERY SECTIONS  (Trino analytics groups)
+----------------------------------------------------------------
+Which analytics sections do you need? (mark with X)
+
+   [ ] counts   - row count discovery on bronze tables
+   [ ] txn      - transaction analytics
+   [ ] risk     - AML / NPA / CIBIL risk queries
+   [ ] custom   - other (describe below)
+
+Custom queries description  : [                              ]
+
+
+================================================================
+   NOTES
+================================================================
+ - Items marked "secret" must be stored in Kubernetes Secrets,
+   never hardcoded or committed to git.
+ - Defaults work for most fields - only override if needed.
+ - Once filled, save this file and share with Claude to
+   scaffold the new project (config.py, Dockerfile, README.md,
+   Kubernetes Job YAMLs will be generated).
+================================================================
+
+   Date filled : [ YYYY-MM-DD ]
+   Filled by   : [ name       ]
+
+================================================================

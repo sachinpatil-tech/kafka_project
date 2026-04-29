@@ -1,0 +1,595 @@
+================================================================
+   PLAN OF ACTION (POA) - LAKEHOUSE PROJECT FIXES
+================================================================
+   Date    : 2026-04-29
+   Project : lakehouse-app (Trino + Kafka + Iceberg + Nessie)
+   Issues  : 5 missing tables, blank fields, pod security warnings
+================================================================
+
+
+================================================================
+ PROBLEM SUMMARY (kya tutta hua hai)
+================================================================
+
+  P1. Bronze me sirf 1 table mili (5 expected the)
+       Missing: finacle_customers, aml_alerts,
+                cibil_bureau, npa_report
+       Extra  : transactions (yeh kahan se?)
+
+  P2. finacle_transactions me data hai (1002 rows)
+       lekin saare fields BLANK hain (channel, branch_code,
+       customer_id, txn_type sab NULL)
+
+  P3. Trino query "Kafka ingestion freshness" fail
+       Reason: column 'kafka_topic' table me hai hi nahi
+
+  P4. PodSecurity warnings (4 violations)
+       allowPrivilegeEscalation, capabilities.drop,
+       runAsNonRoot, seccompProfile
+
+  P5. Kafka ingestion job sirf 1 topic ke liye chala
+       Baaki 4 topics ke liye job missing hai
+
+
+================================================================
+ PART A - CODE SIDE FIXES
+================================================================
+
+
+----------------------------------------------------------------
+ [A1] kafka_consumer.py - Schema mismatch fix karo
+----------------------------------------------------------------
+
+PROBLEM:
+  1002 rows ingest hue, lekin saare fields NULL hain.
+  Iska matlab Kafka JSON message ke field names schema se
+  match nahi kar rahe.
+
+DIAGNOSIS STEPS:
+
+  Step 1: Raw Kafka message dekho
+  ────────────────────────────────
+  $ oc exec -n lakehouse-ingest <kafka-pod> -- \
+      bin/kafka-console-consumer.sh \
+      --bootstrap-server localhost:9092 \
+      --topic finacle-transactions \
+      --max-messages 3 \
+      --from-beginning
+
+  Step 2: Output me JSON ke field names note karo
+  ────────────────────────────────────────────────
+  Example output expected:
+    {
+      "txn_id": "T001",        <- match karna chahiye
+      "account_id": "A001",
+      "customer_id": "C001",
+      ...
+    }
+
+  Step 3: Compare with kafka_consumer.py schema
+  ─────────────────────────────────────────────
+  File: app/kafka_consumer.py (line 26-41)
+  Schema fields: txn_id, account_id, customer_id, txn_type,
+                 amount, currency, txn_date, value_date,
+                 branch_code, channel, narration,
+                 balance_after, status, ref_number
+
+FIX:
+
+  Agar producer "transactionId" bhej raha hai aur schema me
+  "txn_id" hai, toh schema update karo OR producer side change
+  karo. Schema fix easier hai.
+
+  File: app/kafka_consumer.py
+  Change StructField("txn_id", ...) to StructField("transactionId", ...)
+  for ALL fields that don't match.
+
+  ALTERNATIVELY: Add field mapping in parse logic:
+    df = df.withColumn("txn_id", col("transactionId"))
+
+VERIFICATION:
+  Re-run Kafka ingestion job, then query:
+    SELECT * FROM iceberg.bronze.finacle_transactions LIMIT 5;
+  Sab fields populated dikhne chahiye.
+
+
+----------------------------------------------------------------
+ [A2] trino_client.py - kafka_topic column query fix
+----------------------------------------------------------------
+
+PROBLEM:
+  Query "Kafka ingestion freshness" fail ho rahi:
+  ERROR: Column 'kafka_topic' cannot be resolved
+
+ROOT CAUSE:
+  finacle_transactions table me "kafka_topic" column nahi hai.
+  Yeh column kafka_consumer me add nahi kiya gaya tha.
+
+FIX (2 options):
+
+  OPTION A: Column add karo (recommended)
+  ───────────────────────────────────────
+  File: app/kafka_consumer.py
+  Iceberg table me write karte time topic name add karo:
+
+    df = df.withColumn("kafka_topic", lit(topic_name))
+    df = df.withColumn("ingested_at", current_timestamp())
+
+  Yeh metadata har row me chala jayega.
+
+  OPTION B: Query se column hata do
+  ─────────────────────────────────
+  File: app/trino_client.py
+  Search for "kafka_topic" or "Kafka ingestion freshness"
+  Replace with txn_date based freshness:
+
+    SELECT MAX(txn_date) AS last_seen,
+           COUNT(*) AS row_count
+    FROM iceberg.bronze.finacle_transactions;
+
+VERIFICATION:
+  Re-run trino mode:
+    docker run --rm <image> --mode trino --section counts
+
+
+----------------------------------------------------------------
+ [A3] kafka_consumer.py - Multi-topic support add karo
+----------------------------------------------------------------
+
+PROBLEM:
+  Abhi job ek time pe ek topic consume karta hai.
+  5 topics ke liye 5 alag jobs chalane padte hain.
+
+OPTIONAL FIX (if needed):
+  File: app/kafka_consumer.py
+  Function `run()` me topic list support karo:
+
+    def run(mode, topics=None, ...):
+        if topics is None:
+            topics = [config.KAFKA_TOPIC]
+        if isinstance(topics, str):
+            topics = [topics]
+
+        for topic in topics:
+            log.info(f"Processing topic: {topic}")
+            _consume_topic(topic, ...)
+
+  CLI me bhi update:
+    --topic finacle-transactions,finacle-customers,aml-alerts
+
+  NOTE: Ek hi job me sab chalana resource-heavy hai.
+        Production me alag jobs better hain.
+
+
+----------------------------------------------------------------
+ [A4] config.py - Topic-to-table mapping centralize karo
+----------------------------------------------------------------
+
+PROBLEM:
+  Topic name aur table name ka mapping code me bikhra hai.
+
+FIX:
+  File: app/config.py
+  Add mapping dictionary:
+
+    TOPIC_TO_TABLE = {
+        "finacle-transactions": "finacle_transactions",
+        "finacle-customers"   : "finacle_customers",
+        "aml-alerts"          : "aml_alerts",
+        "cibil-bureau"        : "cibil_bureau",
+        "npa-report"          : "npa_report",
+    }
+
+  kafka_consumer.py me usage:
+    table_name = config.TOPIC_TO_TABLE[topic]
+
+
+----------------------------------------------------------------
+ [A5] kafka_consumer.py - Schema per-topic dispatch
+----------------------------------------------------------------
+
+PROBLEM:
+  Currently sirf 2 schemas defined hain
+  (TRANSACTIONS aur CUSTOMERS).
+  Baaki 3 topics ka schema missing.
+
+FIX:
+  File: app/kafka_consumer.py
+  Add 3 more schemas:
+
+    SCHEMA_AML_ALERTS = StructType([
+        StructField("alert_id",     StringType()),
+        StructField("customer_id",  StringType()),
+        StructField("risk_score",   StringType()),
+        StructField("alert_type",   StringType()),
+        StructField("status",       StringType()),
+        StructField("created_at",   StringType()),
+    ])
+
+    SCHEMA_CIBIL_BUREAU = StructType([
+        StructField("customer_id",  StringType()),
+        StructField("cibil_score",  StringType()),
+        StructField("report_date",  StringType()),
+        StructField("defaults",     StringType()),
+    ])
+
+    SCHEMA_NPA_REPORT = StructType([
+        StructField("account_id",       StringType()),
+        StructField("npa_classification",StringType()),
+        StructField("days_overdue",     StringType()),
+        StructField("provision_amount", StringType()),
+        StructField("report_date",      StringType()),
+    ])
+
+  Aur dispatch dictionary:
+    TOPIC_SCHEMAS = {
+        "finacle-transactions": SCHEMA_TRANSACTIONS,
+        "finacle-customers"   : SCHEMA_CUSTOMERS,
+        "aml-alerts"          : SCHEMA_AML_ALERTS,
+        "cibil-bureau"        : SCHEMA_CIBIL_BUREAU,
+        "npa-report"          : SCHEMA_NPA_REPORT,
+    }
+
+  NOTE: Actual field names producer ke saath confirm karna padega.
+
+
+----------------------------------------------------------------
+ [A6] Rebuild aur push karo
+----------------------------------------------------------------
+
+  $ docker build -t lakehouse-app:1.1 .
+  $ docker tag lakehouse-app:1.1 \
+      default-route-openshift-image-registry.apps.YOUR-CLUSTER/lakehouse-ingest/lakehouse-app:1.1
+  $ docker push \
+      default-route-openshift-image-registry.apps.YOUR-CLUSTER/lakehouse-ingest/lakehouse-app:1.1
+
+  Tag bump karo (1.0 -> 1.1) taaki cache hit nahi ho.
+
+
+================================================================
+ PART B - OPENSHIFT SIDE FIXES
+================================================================
+
+
+----------------------------------------------------------------
+ [B1] PodSecurity warnings fix karo
+----------------------------------------------------------------
+
+PROBLEM:
+  4 violations: allowPrivilegeEscalation, capabilities.drop,
+  runAsNonRoot, seccompProfile
+
+FIX:
+  File: trino-poc-pod.yaml
+  Add securityContext at pod AND container level:
+
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: trino-poc-app
+      namespace: lakehouse-ingest
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 185
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: trino-poc-container
+        image: <your-image>
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        args: ["--mode", "trino"]
+
+VERIFY:
+  $ oc apply -f trino-poc-pod.yaml
+  Warning aana band ho jayega.
+
+
+----------------------------------------------------------------
+ [B2] Existing rogue 'transactions' table investigate karo
+----------------------------------------------------------------
+
+  Step 1: Check kya yeh table actually use ho rahi hai
+  ─────────────────────────────────────────────────────
+  Trino se:
+    SELECT COUNT(*) FROM iceberg.bronze.transactions;
+    DESCRIBE iceberg.bronze.transactions;
+    SELECT * FROM iceberg.bronze.transactions LIMIT 3;
+
+  Step 2: Agar useless hai toh delete karo
+  ─────────────────────────────────────────
+    DROP TABLE iceberg.bronze.transactions;
+
+  Step 3: Nessie history check karo
+  ──────────────────────────────────
+  $ curl http://nessie.lakehouse-catalog.svc:19120/api/v2/trees/main/contents
+
+
+----------------------------------------------------------------
+ [B3] Kafka topics verify karo (5 topics exist hain ya nahi)
+----------------------------------------------------------------
+
+  $ oc get pods -n lakehouse-ingest | grep kafka
+
+  Then exec into Kafka broker pod:
+
+  $ oc exec -n lakehouse-ingest <kafka-pod-name> -- \
+      bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+
+  Expected output (5 topics):
+    finacle-transactions
+    finacle-customers
+    aml-alerts
+    cibil-bureau
+    npa-report
+
+  Agar koi topic missing hai toh create karo:
+  $ oc exec -n lakehouse-ingest <kafka-pod> -- \
+      bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+      --create --topic finacle-customers \
+      --partitions 3 --replication-factor 1
+
+
+----------------------------------------------------------------
+ [B4] Sample data Kafka me push karo (testing ke liye)
+----------------------------------------------------------------
+
+  Agar topics khali hain, test data daalo:
+
+  $ oc exec -it -n lakehouse-ingest <kafka-pod> -- \
+      bin/kafka-console-producer.sh \
+      --bootstrap-server localhost:9092 \
+      --topic finacle-customers
+
+  Then paste:
+  {"customer_id":"C001","name":"Ravi Kumar","pan":"ABCDE1234F","mobile":"9876543210"}
+  {"customer_id":"C002","name":"Priya Sharma","pan":"FGHIJ5678K","mobile":"9123456780"}
+  Ctrl+D to exit
+
+
+----------------------------------------------------------------
+ [B5] Saare 5 topics ke liye Kafka ingestion jobs create karo
+----------------------------------------------------------------
+
+  Create file: kafka-ingest-all.yaml
+
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: ingest-finacle-transactions
+      namespace: lakehouse-ingest
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 185
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: app
+            image: image-registry.openshift-image-registry.svc:5000/lakehouse-ingest/lakehouse-app:1.1
+            args: ["--mode", "kafka", "--topic", "finacle-transactions"]
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            env:
+              - name: KAFKA_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: kafka-creds
+                    key: password
+              - name: S3_SECRET_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-creds
+                    key: secret-key
+            resources:
+              requests:
+                memory: "2Gi"
+                cpu: "1"
+              limits:
+                memory: "4Gi"
+                cpu: "2"
+    ---
+    # Repeat for: finacle-customers, aml-alerts,
+    #             cibil-bureau, npa-report
+    # (5 Job sections in same file with --- separator)
+
+  APPLY:
+    $ oc apply -f kafka-ingest-all.yaml
+
+  MONITOR:
+    $ oc get jobs -n lakehouse-ingest
+    $ oc logs -f job/ingest-finacle-transactions -n lakehouse-ingest
+
+
+----------------------------------------------------------------
+ [B6] Secrets verify karo
+----------------------------------------------------------------
+
+  $ oc get secrets -n lakehouse-ingest | grep -E "kafka|minio"
+
+  Expected:
+    kafka-creds
+    minio-creds
+
+  Agar nahi hain toh banao:
+    $ oc create secret generic kafka-creds \
+        --from-literal=password='your-actual-kafka-password' \
+        -n lakehouse-ingest
+
+    $ oc create secret generic minio-creds \
+        --from-literal=secret-key='MyStr0ngP@ssw0rd123' \
+        -n lakehouse-ingest
+
+
+----------------------------------------------------------------
+ [B7] Job completion verify karo
+----------------------------------------------------------------
+
+  $ oc get jobs -n lakehouse-ingest
+
+  Expected output:
+    NAME                            COMPLETIONS  DURATION
+    ingest-finacle-transactions     1/1          2m
+    ingest-finacle-customers        1/1          2m
+    ingest-aml-alerts               1/1          2m
+    ingest-cibil-bureau             1/1          2m
+    ingest-npa-report               1/1          2m
+
+
+----------------------------------------------------------------
+ [B8] Trino se final verification
+----------------------------------------------------------------
+
+  Trino client pod (already running) se:
+
+    $ oc exec -it trino-client-pod -- trino --server <trino-host>:8080
+
+  Then queries:
+    SHOW TABLES FROM iceberg.bronze;
+
+  Expected (5 tables):
+    finacle_transactions
+    finacle_customers
+    aml_alerts
+    cibil_bureau
+    npa_report
+
+  Sample check:
+    SELECT COUNT(*) FROM iceberg.bronze.finacle_customers;
+    SELECT * FROM iceberg.bronze.aml_alerts LIMIT 3;
+
+
+----------------------------------------------------------------
+ [B9] Pura POC re-run karo
+----------------------------------------------------------------
+
+  $ oc delete pod trino-poc-app -n lakehouse-ingest
+  $ oc apply -f trino-poc-pod.yaml
+  $ oc logs -f trino-poc-app -n lakehouse-ingest
+
+  Ab koi error nahi aana chahiye, sab queries pass honge.
+
+
+================================================================
+ EXECUTION ORDER (kya pehle, kya baad me)
+================================================================
+
+  PHASE 1 - DIAGNOSIS (1 hour)
+  ─────────────────────────────
+   [B3] Verify Kafka topics exist
+   [A1] Check raw Kafka message format
+   [B2] Investigate rogue 'transactions' table
+
+  PHASE 2 - CODE FIX (2-3 hours)
+  ───────────────────────────────
+   [A1] Fix kafka_consumer.py schema
+   [A2] Fix kafka_topic column query
+   [A4] Add topic-to-table mapping
+   [A5] Add schemas for 3 missing tables
+   [A6] Rebuild docker image (tag 1.1)
+
+  PHASE 3 - OPENSHIFT FIX (1 hour)
+  ─────────────────────────────────
+   [B1] Fix PodSecurity in YAML files
+   [B6] Verify secrets exist
+   [B4] Push sample data to Kafka (if needed)
+   [B5] Apply 5 Kafka ingestion jobs
+   [B7] Wait for jobs to complete
+
+  PHASE 4 - VERIFICATION (30 min)
+  ────────────────────────────────
+   [B8] Trino me 5 tables dikhne chahiye
+   [B9] POC pod re-run, sab queries pass
+
+  TOTAL TIME: ~5 hours
+
+
+================================================================
+ ROLLBACK PLAN (kuch tut jaye toh)
+================================================================
+
+  1. Image rollback:
+     $ oc set image pod/trino-poc-app \
+         trino-poc-container=lakehouse-app:1.0
+
+  2. Job cleanup:
+     $ oc delete jobs --all -n lakehouse-ingest
+
+  3. Iceberg table rollback (Nessie branch):
+     # Nessie ke through previous commit pe revert
+     $ curl -X POST http://nessie..../api/v2/trees/branch/main/restore
+
+  4. Secrets backup (before changes):
+     $ oc get secret kafka-creds -o yaml > kafka-creds-backup.yaml
+
+
+================================================================
+ SUCCESS CRITERIA (sab thik ho gaya hai pata kaise chale)
+================================================================
+
+  [✓] PodSecurity warnings band ho gaye
+  [✓] 5 tables Bronze me dikh rahi hain
+  [✓] Saare fields populated hain (NULL nahi)
+  [✓] Trino queries me 0 errors
+  [✓] kafka_topic column resolve ho raha hai
+  [✓] 'transactions' rogue table delete ho gayi
+  [✓] All 5 ingestion jobs Status = Completed
+
+
+================================================================
+ USEFUL ONE-LINER COMMANDS (copy paste ready)
+================================================================
+
+  # Kafka topics list
+  oc exec -n lakehouse-ingest <kafka-pod> -- bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+
+  # Sample 1 message from topic
+  oc exec -n lakehouse-ingest <kafka-pod> -- bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic finacle-transactions --max-messages 1 --from-beginning
+
+  # All jobs status
+  oc get jobs -n lakehouse-ingest -w
+
+  # All pods status
+  oc get pods -n lakehouse-ingest
+
+  # Logs of specific job
+  oc logs -f job/ingest-finacle-transactions -n lakehouse-ingest
+
+  # Trino quick query
+  oc exec -it <trino-client-pod> -- trino --server trino:8080 --execute "SHOW TABLES FROM iceberg.bronze"
+
+  # Delete all completed pods
+  oc delete pods --field-selector=status.phase=Succeeded -n lakehouse-ingest
+
+  # Clean MinIO bucket (DANGEROUS)
+  # mc rm --recursive --force minio/lakehouse-warehouse/
+
+  # Nessie branch info
+  curl http://nessie.lakehouse-catalog.svc:19120/api/v2/trees/main
+
+
+================================================================
+ NOTES
+================================================================
+
+  - Production me secrets hardcode nahi karne hain
+  - Image tag har change pe bump karna (1.0 -> 1.1 -> 1.2)
+  - Streaming mode ke liye separate StatefulSet/Deployment use karo,
+    Job nahi (because streaming kabhi khatam nahi hota)
+  - Bronze layer "raw" hai - Silver/Gold layer ke liye separate
+    transformation jobs lagenge (future scope)
+
+================================================================
+   Date created : 2026-04-29
+   For project  : Banking Lakehouse - lakehouse-app
+   Issues       : 5 fixes (3 code + 2 openshift)
+================================================================

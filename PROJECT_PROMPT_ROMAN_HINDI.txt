@@ -1,0 +1,365 @@
+================================================================
+   LAKEHOUSE PROJECT - COMPLETE PROMPT (ROMAN HINDI)
+================================================================
+   Yeh file pura project ka exact data hai. Isko kisi bhi
+   AI assistant ko prompt ke roop me de do, woh same project
+   bana dega. Sab values actual hain - copy-paste ready.
+================================================================
+
+
+----------------------------------------------------------------
+ PROMPT START - YAHAN SE COPY KARO
+----------------------------------------------------------------
+
+Mujhe ek "Banking Lakehouse" naam ka containerized Python
+project banana hai. Yeh project do kaam karta hai:
+
+  1. Kafka se data padhta hai aur Iceberg tables me likhta hai
+     (PySpark + Nessie catalog + MinIO storage use karke)
+  2. Trino ke through Bronze layer tables pe analytics
+     queries chalata hai
+
+Project OpenShift / Kubernetes pe deploy hoga.
+
+
+================================================================
+ 1. PROJECT IDENTITY
+================================================================
+Project Name        : lakehouse-app
+Image Tag           : 1.0
+Namespace           : lakehouse-catalog (query ke liye)
+                      lakehouse-ingest  (ingestion ke liye)
+Maintainer          : Data Engineering Team
+Description         : Banking Lakehouse - containerized Kafka
+                      consumer + Trino query client
+Base Image          : apache/spark:3.5.4-python3
+Run As User         : 185 (Spark default UID, non-root)
+
+
+================================================================
+ 2. FOLDER STRUCTURE
+================================================================
+lakehouse-app/
+|-- app/
+|   |-- __init__.py
+|   |-- index.py              # CLI entrypoint
+|   |-- config.py             # env-based config
+|   |-- kafka_consumer.py     # Kafka -> Iceberg
+|   |-- trino_client.py       # Trino analytics
+|   |-- utils.py              # logging helpers
+|-- requirements.txt
+|-- Dockerfile
+|-- .dockerignore
+|-- README.md
+
+
+================================================================
+ 3. KAFKA CONFIGURATION
+================================================================
+KAFKA_BOOTSTRAP_SERVERS : my-cluster-kafka-bootstrap.lakehouse-ingest.svc.cluster.local:9092
+KAFKA_TOPIC             : finacle-transactions
+KAFKA_SECURITY_PROTOCOL : SASL_PLAINTEXT
+KAFKA_SASL_MECHANISM    : SCRAM-SHA-512
+KAFKA_USERNAME          : app-user
+KAFKA_PASSWORD          : change-me   (Kubernetes secret me rakhna)
+
+
+================================================================
+ 4. MINIO / S3 CONFIGURATION
+================================================================
+S3_ENDPOINT   : http://minio-api.lakehouse-data.svc.cluster.local:9000
+S3_ACCESS_KEY : minioadmin
+S3_SECRET_KEY : MyStr0ngP@ssw0rd123   (secret me rakhna)
+S3_REGION     : us-east-1
+Bucket        : lakehouse-warehouse
+
+
+================================================================
+ 5. ICEBERG / NESSIE CONFIGURATION
+================================================================
+ICEBERG_WAREHOUSE : s3a://lakehouse-warehouse/warehouse
+NESSIE_URI        : http://nessie.lakehouse-catalog.svc:19120/api/v2
+NESSIE_REF        : main
+
+
+================================================================
+ 6. TRINO CONFIGURATION
+================================================================
+TRINO_HOST        : trino.lakehouse-catalog.svc.cluster.local
+TRINO_PORT        : 8080
+TRINO_USER        : admin
+TRINO_CATALOG     : iceberg
+TRINO_SCHEMA      : bronze
+TRINO_HTTP_SCHEME : http
+
+
+================================================================
+ 7. BRONZE TABLES (5 tables)
+================================================================
+1. finacle_transactions
+2. finacle_customers
+3. aml_alerts
+4. cibil_bureau
+5. npa_report
+
+
+================================================================
+ 8. KAFKA TOPIC SCHEMAS
+================================================================
+
+[A] finacle-transactions ke fields:
+    txn_id, account_id, customer_id, txn_type, amount,
+    currency, txn_date, value_date, branch_code, channel,
+    narration, balance_after, status, ref_number
+    (sab StringType)
+
+[B] finacle-customers ke fields:
+    customer_id, name, pan, aadhaar_masked, mobile, email,
+    dob, ...
+    (sab StringType)
+
+(Same pattern - aml_alerts, cibil_bureau, npa_report)
+
+
+================================================================
+ 9. PYTHON DEPENDENCIES (requirements.txt)
+================================================================
+pyspark==3.5.4
+trino==0.330.0
+pandas==2.2.0
+tabulate==0.9.0
+requests==2.32.3
+
+
+================================================================
+ 10. SPARK / ICEBERG JARS (Dockerfile me download karna)
+================================================================
+1. iceberg-spark-runtime-3.5_2.12-1.7.1.jar
+2. iceberg-aws-bundle-1.7.1.jar
+3. iceberg-nessie-1.7.1.jar
+4. nessie-spark-extensions-3.5_2.12-0.92.1.jar
+5. spark-sql-kafka-0-10_2.12-3.5.4.jar
+6. spark-token-provider-kafka-0-10_2.12-3.5.4.jar
+7. kafka-clients-3.6.1.jar
+8. commons-pool2-2.11.1.jar
+
+Source : https://repo1.maven.org/maven2/
+
+
+================================================================
+ 11. CLI ENTRYPOINT (index.py)
+================================================================
+prog name   : lakehouse
+description : Banking Lakehouse - Kafka consumer + Trino query
+              client
+
+ARGUMENTS:
+--mode          : required, choices = ["kafka", "trino"]
+--topic         : default = None (kafka mode)
+--consume-mode  : default = "batch", choices = ["batch", "streaming"]
+--checkpoint-dir: default = "/tmp/kafka-iceberg-checkpoints"
+--section       : default = None, choices = ["counts", "txn", "risk"]
+--show-config   : flag, config print karke exit
+
+
+================================================================
+ 12. DOCKERFILE KEY POINTS
+================================================================
+- Base : apache/spark:3.5.4-python3
+- USER root (jars install karne ke liye)
+- ENV variables sab default values ke saath
+- WORKDIR /opt/spark/jars  -> jars download
+- WORKDIR /app             -> requirements + app code copy
+- Entrypoint script : /usr/local/bin/entrypoint.sh
+  Logic:
+    --mode kafka -> spark-submit chalao
+    --mode trino -> python -m app.index
+- Final USER 185 (non-root)
+- ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+- CMD ["--mode", "trino"]
+- ENV PYTHONUNBUFFERED=1
+- ENV PYTHONDONTWRITEBYTECODE=1
+- ENV AWS_REGION=us-east-1
+
+
+================================================================
+ 13. KUBERNETES JOB EXAMPLES
+================================================================
+
+[A] TRINO QUERY JOB:
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lakehouse-query-counts
+  namespace: lakehouse-catalog
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: app
+        image: image-registry.openshift-image-registry.svc:5000/lakehouse-catalog/lakehouse-app:1.0
+        args: ["--mode", "trino", "--section", "counts"]
+
+
+[B] KAFKA INGEST JOB:
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lakehouse-ingest-transactions
+  namespace: lakehouse-ingest
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: app
+        image: image-registry.openshift-image-registry.svc:5000/lakehouse-ingest/lakehouse-app:1.0
+        args: ["--mode", "kafka", "--topic", "finacle-transactions"]
+        env:
+          - name: KAFKA_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: kafka-creds
+                key: password
+          - name: S3_SECRET_KEY
+            valueFrom:
+              secretKeyRef:
+                name: minio-creds
+                key: secret-key
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "1"
+          limits:
+            memory: "4Gi"
+            cpu: "2"
+
+
+================================================================
+ 14. KUBERNETES SECRETS (one-time setup)
+================================================================
+oc create secret generic kafka-creds \
+  --from-literal=password='your-kafka-password' \
+  -n lakehouse-ingest
+
+oc create secret generic minio-creds \
+  --from-literal=secret-key='MyStr0ngP@ssw0rd123' \
+  -n lakehouse-ingest
+
+
+================================================================
+ 15. BUILD & DEPLOY COMMANDS
+================================================================
+
+[A] LOCAL DOCKER BUILD:
+docker build -t lakehouse-app:1.0 .
+
+[B] DOCKER HUB PUSH:
+docker tag lakehouse-app:1.0 yourname/lakehouse-app:1.0
+docker login
+docker push yourname/lakehouse-app:1.0
+
+[C] OPENSHIFT INTERNAL REGISTRY PUSH:
+oc registry login
+docker tag lakehouse-app:1.0 \
+  default-route-openshift-image-registry.apps.YOUR-CLUSTER/lakehouse-catalog/lakehouse-app:1.0
+docker push \
+  default-route-openshift-image-registry.apps.YOUR-CLUSTER/lakehouse-catalog/lakehouse-app:1.0
+
+[D] OPENSHIFT BUILDCONFIG (no local docker):
+oc new-build --strategy docker --binary --name lakehouse-app -n lakehouse-catalog
+oc start-build lakehouse-app --from-dir . -n lakehouse-catalog --follow
+
+
+================================================================
+ 16. RUN COMMANDS (TESTING)
+================================================================
+
+# Trino query mode (lightweight)
+docker run --rm \
+  -e TRINO_HOST=trino.lakehouse-catalog.svc.cluster.local \
+  -e TRINO_PORT=8080 \
+  lakehouse-app:1.0 --mode trino --section counts
+
+# Kafka ingestion mode
+docker run --rm \
+  -e KAFKA_BOOTSTRAP_SERVERS=my-cluster-kafka-bootstrap:9092 \
+  -e KAFKA_PASSWORD='your-secret' \
+  -e S3_SECRET_KEY='your-minio-secret' \
+  lakehouse-app:1.0 --mode kafka --topic finacle-transactions
+
+# Show resolved config and exit
+docker run --rm lakehouse-app:1.0 --show-config
+
+
+================================================================
+ 17. LOCAL DEVELOPMENT
+================================================================
+pip install -r requirements.txt
+
+# Trino mode
+python -m app.index --mode trino --section counts
+
+# Kafka mode
+spark-submit \
+  --conf spark.driver.extraJavaOptions=-Daws.region=us-east-1 \
+  --conf spark.executor.extraJavaOptions=-Daws.region=us-east-1 \
+  -m app.index --mode kafka --topic finacle-transactions
+
+
+================================================================
+ 18. TRINO QUERY SECTIONS
+================================================================
+counts : sab bronze tables ke row count nikalo
+txn    : transaction analytics queries
+risk   : AML / NPA / CIBIL risk queries
+
+
+================================================================
+ 19. TROUBLESHOOTING
+================================================================
+
+[A] "bronze schema not found"
+    -> Pehle Kafka ingestion chalao, fir Trino chalao
+
+[B] "Unable to load region"
+    -> AWS_REGION=us-east-1 set hai ya nahi check karo
+
+[C] "Connection refused" to Trino
+    -> Service reachable hai ya nahi check karo:
+       oc exec <pod> -- curl -s http://$TRINO_HOST:$TRINO_PORT/v1/info
+
+[D] Spark consumer crash - missing jars
+    -> Verify karo:
+       docker run --rm --entrypoint ls lakehouse-app:1.0 \
+         /opt/spark/jars | grep -iE "iceberg|kafka|nessie"
+
+
+================================================================
+ PROMPT END - YAHAN TAK COPY KARO
+================================================================
+
+
+----------------------------------------------------------------
+ INSTRUCTIONS FOR USE
+----------------------------------------------------------------
+1. Upar wala "PROMPT START" se "PROMPT END" tak ka portion
+   copy karo.
+
+2. Kisi bhi AI assistant (ChatGPT, Claude, Gemini, etc.)
+   ko paste karo.
+
+3. Last me yeh line add karo:
+   "Iss spec ke hisab se mujhe pura project banake do -
+    saare files (config.py, index.py, kafka_consumer.py,
+    trino_client.py, utils.py, Dockerfile, requirements.txt,
+    README.md) chahiye."
+
+4. Agar kuch field change karna hai (jaise namespace ya
+   topic name), woh upar values me modify karke prompt
+   me bhej do.
+
+================================================================
+   READY TO USE - SAVE THIS FILE AND USE AS PROMPT
+================================================================

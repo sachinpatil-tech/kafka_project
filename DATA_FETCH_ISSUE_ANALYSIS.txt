@@ -1,0 +1,619 @@
+================================================================
+   DATA FETCH ISSUE - ROOT CAUSE & TEST CASES
+================================================================
+   Setup    : Sirf 1 Kafka topic available -> finacle-transactions
+   Goal     : Yeh table use karke saare test cases run karna
+   Issue    : 1002 rows ingest huye, lekin fields BLANK/NULL hain
+================================================================
+
+
+================================================================
+ 1. ASLI PROBLEM KYA HAI?
+================================================================
+
+  Aapke output me yeh dikha:
+
+   +-----------+-------------+----------------+--------------------+
+   | channel   |   txn_count |   total_amount |   unique_customers |
+   |-----------+-------------+----------------+--------------------|
+   |           |        1002 |      4.996e+07 |                  0 |
+   +-----------+-------------+----------------+--------------------+
+       ^                                              ^
+       |                                              |
+   BLANK !!!                                       ZERO !!!
+
+
+  CLUES kya bata rahe hain:
+
+   ✓ row count = 1002    -> Data ingest ho raha hai
+   ✓ total_amount works  -> 'amount' field PARSE ho raha hai
+   ✗ channel = blank     -> 'channel' field PARSE NAHI ho raha
+   ✗ customer_id = NULL  -> 'customer_id' field PARSE NAHI ho raha
+   ✗ branch_code = blank -> 'branch_code' field PARSE NAHI ho raha
+   ✗ txn_type = blank    -> 'txn_type' field PARSE NAHI ho raha
+
+
+  CONCLUSION:
+  ───────────
+  Kuch fields parse ho rahe hain, kuch nahi.
+  Iska matlab JSON STRUCTURE me MISMATCH hai.
+
+
+================================================================
+ 2. ROOT CAUSE (technical explanation)
+================================================================
+
+  Code: app/kafka_consumer.py (line 249-257)
+
+      df_parsed = (
+          df_raw
+          .selectExpr("CAST(value AS STRING) as json_value")
+          .select(
+              col("kafka_key"),
+              from_json(col("json_value"), schema).alias("data")  <-- YAHAN
+          )
+          .select("data.*")
+      )
+
+
+  HOW PySpark `from_json` WORKS:
+  ──────────────────────────────
+  - Schema me jo field name diya hai, woh JSON me bilkul WAISA hi
+    hona chahiye
+  - Agar JSON me field nahi hai -> NULL aata hai
+  - Agar field name spelling/case alag hai -> NULL aata hai
+  - Error NAHI throw karta - silently NULL bharta hai
+
+
+  SCHEMA EXPECTS (kafka_consumer.py line 26-41):
+  ──────────────────────────────────────────────
+   txn_id       account_id    customer_id   txn_type
+   amount       currency      txn_date      value_date
+   branch_code  channel       narration     balance_after
+   status       ref_number
+
+
+  PRODUCER LIKELY SEND KAR RAHA HAI:
+  ──────────────────────────────────
+   txnId             OR  transactionId
+   accountId         OR  acctId
+   customerId        OR  custId
+   transactionType   OR  txnType         <- camelCase
+   amount            OR  amount          <- match!
+   currency          OR  currency        <- match!
+   txnDate           OR  transactionDate
+   valueDate
+   branchCode        OR  branch          <- camelCase
+   channel           OR  channelType     OR  paymentMode
+   narration         OR  description
+   balanceAfter      OR  balance
+   status            OR  txnStatus
+   refNumber         OR  referenceNo
+
+
+  BAS YAHI HAI ASLI BUG:
+  ─────────────────────
+  Producer "customerId" bhej raha hai
+  Schema  "customer_id" expect kar raha hai
+  Result: NULL
+
+
+================================================================
+ 3. CONFIRM KAISE KAREN (ek hi command se)
+================================================================
+
+  STEP 1: Raw Kafka message dekho (sabse important step)
+  ──────────────────────────────────────────────────────
+
+  Apne Kafka broker pod me jao:
+
+   $ oc get pods -n lakehouse-ingest | grep kafka
+
+   $ oc exec -it -n lakehouse-ingest <kafka-pod-name> -- bash
+
+   $ bin/kafka-console-consumer.sh \
+       --bootstrap-server localhost:9092 \
+       --topic finacle-transactions \
+       --max-messages 3 \
+       --from-beginning
+
+
+  STEP 2: Output dekh ke confirm karo
+  ────────────────────────────────────
+
+  Agar output AISA aaya:
+
+      {
+        "txn_id": "T001",
+        "customer_id": "C001",
+        "channel": "ATM",
+        ...
+      }
+      ^
+      |
+   THEN problem kuch aur hai (data corruption ya special chars)
+
+
+  Lekin agar output AISA aaya:
+
+      {
+        "txnId": "T001",
+        "customerId": "C001",
+        "channelType": "ATM",
+        ...
+      }
+      ^
+      |
+   THIS IS THE BUG !!! Field names match nahi kar rahe.
+
+
+  STEP 3: Trino se confirm karo
+  ──────────────────────────────
+
+  Trino client se yeh query chalao:
+
+      SELECT * FROM iceberg.bronze.finacle_transactions
+      LIMIT 1;
+
+  Output:
+   - Agar saare fields blank/NULL  -> 100% schema mismatch
+   - Agar kuch fields filled       -> partial mismatch
+   - Agar JSON jaisa string dikh raha -> JSON parse hi nahi hua
+
+
+================================================================
+ 4. FIX (sirf code change, NEW pod/table NAHI)
+================================================================
+
+  File   : app/kafka_consumer.py
+  Lines  : 26-41
+  Action : Schema field names ko EXACT JSON keys ke saath match karo
+
+
+  EXAMPLE FIX (assuming producer camelCase use kar raha hai):
+  ───────────────────────────────────────────────────────────
+
+  OLD (line 26-41):
+   ┌──────────────────────────────────────────────┐
+   │ SCHEMA_TRANSACTIONS = StructType([           │
+   │   StructField("txn_id", StringType()),       │
+   │   StructField("account_id", StringType()),   │
+   │   StructField("customer_id", StringType()),  │
+   │   StructField("txn_type", StringType()),     │
+   │   StructField("amount", StringType()),       │
+   │   StructField("currency", StringType()),     │
+   │   StructField("txn_date", StringType()),     │
+   │   StructField("value_date", StringType()),   │
+   │   StructField("branch_code", StringType()),  │
+   │   StructField("channel", StringType()),      │
+   │   StructField("narration", StringType()),    │
+   │   StructField("balance_after", StringType()),│
+   │   StructField("status", StringType()),       │
+   │   StructField("ref_number", StringType()),   │
+   │ ])                                           │
+   └──────────────────────────────────────────────┘
+
+  NEW (after seeing actual Kafka JSON):
+   ┌──────────────────────────────────────────────┐
+   │ SCHEMA_TRANSACTIONS = StructType([           │
+   │   StructField("txnId", StringType()),        │
+   │   StructField("accountId", StringType()),    │
+   │   StructField("customerId", StringType()),   │
+   │   StructField("txnType", StringType()),      │
+   │   StructField("amount", StringType()),       │
+   │   StructField("currency", StringType()),     │
+   │   StructField("txnDate", StringType()),      │
+   │   StructField("valueDate", StringType()),    │
+   │   StructField("branchCode", StringType()),   │
+   │   StructField("channel", StringType()),      │
+   │   StructField("narration", StringType()),    │
+   │   StructField("balanceAfter", StringType()), │
+   │   StructField("status", StringType()),       │
+   │   StructField("refNumber", StringType()),    │
+   │ ])                                           │
+   └──────────────────────────────────────────────┘
+
+
+  BETTER APPROACH - rename WHILE parsing:
+  ────────────────────────────────────────
+
+  Schema producer ke field names me rakho, fir Spark me rename
+  karke Iceberg me snake_case me likho:
+
+   ┌──────────────────────────────────────────────┐
+   │ # In _process_batch function (around line 257)│
+   │                                              │
+   │ from pyspark.sql.functions import col        │
+   │                                              │
+   │ df_parsed = df_parsed.select(                │
+   │   col("data.txnId").alias("txn_id"),         │
+   │   col("data.customerId").alias("customer_id"),│
+   │   col("data.branchCode").alias("branch_code"),│
+   │   col("data.txnType").alias("txn_type"),     │
+   │   col("data.amount").alias("amount"),        │
+   │   col("data.channel").alias("channel"),      │
+   │   ...                                        │
+   │ )                                            │
+   └──────────────────────────────────────────────┘
+
+  Iss approach se Trino queries change nahi karne padengi.
+
+
+================================================================
+ 5. FIX KE BAAD KYA KARNA
+================================================================
+
+  STEP 1: Existing table ko empty karo (purana data corrupt hai)
+
+   Trino se:
+   $ DROP TABLE iceberg.bronze.finacle_transactions;
+
+   YA Spark se (kafka_consumer.py me already createOrReplace hai
+   line 268, toh job re-run karne se table replace ho jayegi)
+
+
+  STEP 2: Docker image rebuild karo (NEW pod nahi - same job)
+
+   $ docker build -t lakehouse-app:1.1 .
+   $ docker tag lakehouse-app:1.1 \
+       <registry>/lakehouse-ingest/lakehouse-app:1.1
+   $ docker push \
+       <registry>/lakehouse-ingest/lakehouse-app:1.1
+
+
+  STEP 3: Existing job ko delete karke same job re-apply
+
+   $ oc delete job lakehouse-ingest-transactions \
+       -n lakehouse-ingest
+
+   YAML me image tag update karo (1.0 -> 1.1):
+
+   $ oc apply -f kafka-job.yaml
+
+
+  STEP 4: Trino se verify
+
+   SELECT customer_id, channel, branch_code, amount
+   FROM iceberg.bronze.finacle_transactions
+   LIMIT 5;
+
+   Ab values dikhne chahiye, blank nahi.
+
+
+================================================================
+ 6. SAARE TEST CASES (sirf finacle-transactions table se)
+================================================================
+
+  Aapke paas ek table hai. Phir bhi 12+ test cases possible hain
+  is single table se. Yahan saare test cases:
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 1 : Basic row count                              │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT COUNT(*) AS total_rows                              │
+  │ FROM iceberg.bronze.finacle_transactions;                  │
+  │                                                            │
+  │ Expected : 1002 (or whatever ingested)                     │
+  │ Tests    : Table exists, data ingested                     │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 2 : NULL field check (data quality)              │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   COUNT(*) AS total,                                       │
+  │   COUNT(customer_id) AS customer_id_filled,                │
+  │   COUNT(channel) AS channel_filled,                        │
+  │   COUNT(branch_code) AS branch_code_filled,                │
+  │   COUNT(txn_type) AS txn_type_filled,                      │
+  │   COUNT(amount) AS amount_filled                           │
+  │ FROM iceberg.bronze.finacle_transactions;                  │
+  │                                                            │
+  │ Expected : All counts should equal total                   │
+  │ Tests    : Fields properly populated                       │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 3 : Sample data inspection                       │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT * FROM iceberg.bronze.finacle_transactions          │
+  │ LIMIT 5;                                                   │
+  │                                                            │
+  │ Expected : Real values, no nulls                           │
+  │ Tests    : End-to-end ingestion correct                    │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 4 : Channel distribution                         │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   channel,                                                 │
+  │   COUNT(*) AS txn_count,                                   │
+  │   SUM(CAST(amount AS DECIMAL(18,2))) AS total_amount       │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ WHERE channel IS NOT NULL AND channel <> ''                │
+  │ GROUP BY channel                                           │
+  │ ORDER BY txn_count DESC;                                   │
+  │                                                            │
+  │ Expected : ATM, Branch, Online, UPI, etc with counts       │
+  │ Tests    : Group-by aggregation, channel data quality      │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 5 : High-value transactions                      │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   txn_id,                                                  │
+  │   customer_id,                                             │
+  │   amount,                                                  │
+  │   txn_type,                                                │
+  │   txn_date                                                 │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ WHERE CAST(amount AS DECIMAL(18,2)) >= 1000000             │
+  │ ORDER BY CAST(amount AS DECIMAL(18,2)) DESC                │
+  │ LIMIT 20;                                                  │
+  │                                                            │
+  │ Expected : Top 20 transactions >= 10 lakh                  │
+  │ Tests    : Filter, sort, type cast                         │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 6 : Daily transaction trend                      │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   txn_date,                                                │
+  │   COUNT(*) AS daily_count,                                 │
+  │   SUM(CAST(amount AS DECIMAL(18,2))) AS daily_total        │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ WHERE txn_date IS NOT NULL                                 │
+  │ GROUP BY txn_date                                          │
+  │ ORDER BY txn_date DESC                                     │
+  │ LIMIT 30;                                                  │
+  │                                                            │
+  │ Expected : Last 30 days transaction trend                  │
+  │ Tests    : Date grouping, time-series                      │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 7 : Top customers by transaction count           │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   customer_id,                                             │
+  │   COUNT(*) AS txn_count,                                   │
+  │   SUM(CAST(amount AS DECIMAL(18,2))) AS total_spent        │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ WHERE customer_id IS NOT NULL                              │
+  │ GROUP BY customer_id                                       │
+  │ ORDER BY txn_count DESC                                    │
+  │ LIMIT 10;                                                  │
+  │                                                            │
+  │ Expected : Top 10 customers                                │
+  │ Tests    : Customer-level aggregation                      │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 8 : Branch performance                           │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   branch_code,                                             │
+  │   COUNT(*) AS txn_count,                                   │
+  │   AVG(CAST(amount AS DECIMAL(18,2))) AS avg_txn,           │
+  │   COUNT(DISTINCT customer_id) AS unique_customers          │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ WHERE branch_code IS NOT NULL                              │
+  │ GROUP BY branch_code                                       │
+  │ ORDER BY txn_count DESC;                                   │
+  │                                                            │
+  │ Expected : Branch-level metrics                            │
+  │ Tests    : Multi-aggregation                               │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 9 : Transaction type breakdown                   │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   txn_type,                                                │
+  │   status,                                                  │
+  │   COUNT(*) AS count                                        │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ GROUP BY txn_type, status                                  │
+  │ ORDER BY txn_type, status;                                 │
+  │                                                            │
+  │ Expected : Credit/Debit x Success/Failed matrix            │
+  │ Tests    : Multi-column groupby                            │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 10 : Failed transactions detection               │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   txn_date,                                                │
+  │   COUNT(*) AS failed_count,                                │
+  │   SUM(CAST(amount AS DECIMAL(18,2))) AS failed_amount      │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ WHERE LOWER(status) IN ('failed', 'rejected', 'error')     │
+  │ GROUP BY txn_date                                          │
+  │ ORDER BY txn_date DESC;                                    │
+  │                                                            │
+  │ Expected : Daily failure trend                             │
+  │ Tests    : String filter, status analysis                  │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 11 : Currency-wise summary                       │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   currency,                                                │
+  │   COUNT(*) AS txn_count,                                   │
+  │   SUM(CAST(amount AS DECIMAL(18,2))) AS total_amount       │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ GROUP BY currency                                          │
+  │ ORDER BY total_amount DESC;                                │
+  │                                                            │
+  │ Expected : INR / USD / EUR breakdown                       │
+  │ Tests    : Multi-currency support                          │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 12 : Duplicate detection                         │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   txn_id,                                                  │
+  │   COUNT(*) AS occurrences                                  │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ GROUP BY txn_id                                            │
+  │ HAVING COUNT(*) > 1;                                       │
+  │                                                            │
+  │ Expected : Empty (no duplicates) ideally                   │
+  │ Tests    : Data integrity                                  │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 13 : Reference number uniqueness                 │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   COUNT(*) AS total,                                       │
+  │   COUNT(DISTINCT ref_number) AS unique_refs,               │
+  │   COUNT(*) - COUNT(DISTINCT ref_number) AS duplicates      │
+  │ FROM iceberg.bronze.finacle_transactions;                  │
+  │                                                            │
+  │ Expected : duplicates = 0                                  │
+  │ Tests    : Unique constraint validation                    │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 14 : Amount range distribution (buckets)         │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   CASE                                                     │
+  │     WHEN CAST(amount AS DECIMAL) < 1000      THEN 'Micro'  │
+  │     WHEN CAST(amount AS DECIMAL) < 10000     THEN 'Small'  │
+  │     WHEN CAST(amount AS DECIMAL) < 100000    THEN 'Medium' │
+  │     WHEN CAST(amount AS DECIMAL) < 1000000   THEN 'Large'  │
+  │     ELSE 'XLarge'                                          │
+  │   END AS bucket,                                           │
+  │   COUNT(*) AS count                                        │
+  │ FROM iceberg.bronze.finacle_transactions                   │
+  │ GROUP BY 1                                                 │
+  │ ORDER BY count DESC;                                       │
+  │                                                            │
+  │ Expected : Micro/Small/Medium/Large/XLarge counts          │
+  │ Tests    : CASE expression, bucketing                      │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 15 : Iceberg time travel (snapshot history)      │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT *                                                   │
+  │ FROM iceberg.bronze."finacle_transactions$snapshots";      │
+  │                                                            │
+  │ Expected : List of snapshots                               │
+  │ Tests    : Iceberg metadata, snapshot tracking             │
+  └────────────────────────────────────────────────────────────┘
+
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ TEST CASE 16 : File metadata (data files)                  │
+  ├────────────────────────────────────────────────────────────┤
+  │ SELECT                                                     │
+  │   file_path,                                               │
+  │   record_count,                                            │
+  │   file_size_in_bytes                                       │
+  │ FROM iceberg.bronze."finacle_transactions$files";          │
+  │                                                            │
+  │ Expected : List of Parquet files in MinIO                  │
+  │ Tests    : Iceberg file management                         │
+  └────────────────────────────────────────────────────────────┘
+
+
+================================================================
+ 7. FOR FAST TESTING - shell script bana lo
+================================================================
+
+  Sab queries ek shell file me dalo, ek hi command me run:
+
+  File: test-all.sh
+  ──────────────────
+
+   #!/bin/bash
+   # Run all 16 test cases sequentially
+
+   TRINO_POD="trino-coordinator-pod-name"
+   NS="lakehouse-catalog"
+
+   queries=(
+     "SELECT COUNT(*) FROM iceberg.bronze.finacle_transactions"
+     "SELECT * FROM iceberg.bronze.finacle_transactions LIMIT 3"
+     "SELECT channel, COUNT(*) FROM iceberg.bronze.finacle_transactions GROUP BY channel"
+     # ... add more
+   )
+
+   for q in "${queries[@]}"; do
+       echo "==> $q"
+       oc exec -n $NS $TRINO_POD -- trino --execute "$q"
+       echo ""
+   done
+
+
+================================================================
+ 8. TROUBLESHOOTING (test fail ho jaye toh)
+================================================================
+
+  PROBLEM: "Table not found"
+  ──────────────────────────
+  ─> Kafka job re-run karo (purana data ho sakta hai)
+
+  PROBLEM: "All NULL fields"
+  ──────────────────────────
+  ─> Section 3 confirm karo - JSON field mismatch hai
+  ─> Section 4 fix apply karo
+
+  PROBLEM: "Cast errors"
+  ──────────────────────
+  ─> amount field me non-numeric hai (jaise "1,000" ya "INR 100")
+  ─> CAST ke pehle REPLACE use karo:
+     CAST(REPLACE(REPLACE(amount, ',', ''), 'INR ', '') AS DECIMAL)
+
+  PROBLEM: "Query timeout"
+  ────────────────────────
+  ─> 1002 rows par bhi slow? Trino coordinator memory check karo
+  ─> SET SESSION query_max_memory='1GB';
+
+
+================================================================
+ 9. SUMMARY (1 line me)
+================================================================
+
+  PROBLEM  : Kafka JSON me field names alag hain (camelCase),
+             code me snake_case expect ho raha hai.
+             Result: silent NULL fields.
+
+  CONFIRM  : oc exec ... kafka-console-consumer ... raw JSON dekho.
+
+  FIX      : kafka_consumer.py line 26-41 me schema field names
+             ko EXACT JSON keys ke saath match karo.
+
+  TEST     : Sirf finacle_transactions table se 16 test cases
+             possible hain (groupby, filter, time-travel, etc.)
+
+
+================================================================
+   Date     : 2026-04-29
+   File     : DATA_FETCH_ISSUE_ANALYSIS.txt
+   Project  : Banking Lakehouse - lakehouse-app
+================================================================
